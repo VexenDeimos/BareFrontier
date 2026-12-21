@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.1.8
+
+- Added native compatibility with VCO's redundant Toggle Clothing footer action. Hides and disables that action when detected in the BODY tab, with automatic footer reflow.
+- Preserved the original Toggle Hab Suit action and the rest of the Character Creator controls.
+- Added a bounded initialization safeguard for CharGenMenu preset callbacks when SFEE is loaded.
+- Preserved existing vanilla and CharGenMenu compatibility, keyboard and controller navigation, preview-only clothing restoration, and the optional automatic NUDE setting.
+- No replacement SWF files or new dependencies are required.
+
+If using the optional MOS compatibility patch, update it to v1.0.1 alongside Bare Frontier v0.1.8.
+
 ## v0.1.7
 
 - Added `BareFrontier.ini` with optional `NudeOnByDefault` setting (`0` is the backwards-compatible default).

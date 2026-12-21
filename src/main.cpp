@@ -9,6 +9,7 @@
 #include "RE/S/ScaleformGFxFunctionHandler.h"
 #include "RE/S/ScaleformGFxValue.h"
 #include "RE/T/TESObjectARMO.h"
+#include "ChargenFooterCompatibility.h"
 
 #include <atomic>
 #include <chrono>
@@ -27,7 +28,7 @@
 
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (c) 2026 VexenDeimos
-// Bare Frontier v0.1.7-rc3 release candidate.
+// Bare Frontier v0.1.8.
 // Changes are deliberately limited to the character editor's separate MenuActor.
 // Player equipment, records, and save data are not modified.
 namespace
@@ -44,6 +45,26 @@ namespace
     bool g_autoNudePending = false; // One-shot, per Character Creator session.
     Clock::time_point g_chargenOpenedAt{};
     RE::MenuActor* g_changedActor = nullptr;
+
+    // Per-menu scalar state only; never retain GFx objects across UI ticks.
+    bool g_vcoLoaded = false;
+    bool g_sfeeLoaded = false;
+    bool g_presetWaitLogged = false;
+    bool g_presetStatusLogged = false;
+    bool g_footerFailureLogged = false;
+    unsigned g_footerSuppressions = 0;
+    Clock::time_point g_footerNext{};
+
+    void ResetFooterCompatibility()
+    {
+        g_vcoLoaded = false;
+        g_sfeeLoaded = false;
+        g_presetWaitLogged = false;
+        g_presetStatusLogged = false;
+        g_footerFailureLogged = false;
+        g_footerSuppressions = 0;
+        g_footerNext = Clock::time_point{};
+    }
 
     struct SavedArmor
     {
@@ -135,6 +156,31 @@ namespace
             !main.GetMember("BodyPage_mc", &body) || !body.IsDisplayObject()) return false;
         if (mainOut) *mainOut = main;
         return true;
+    }
+
+    void TrySuppressVcoFooter()
+    {
+        if (!g_chargenOpen.load() || !g_installed || !g_vcoLoaded) return;
+        const auto now = Clock::now();
+        if (now < g_footerNext) return;
+        g_footerNext = now + std::chrono::milliseconds(50);
+        GFxValue root, body, main;
+        if (!ResolveUI(root, body, &main) || !IsBodyPageActive(main)) return;
+
+        // The live trace identifies this as VCO's injected button, independent
+        // of the stock HAB SUIT action. Work with either menu implementation.
+        using namespace BF::FooterCompatibility;
+        const auto result = Suppress(main, g_vcoLoaded);
+        if (result == Result::Suppressed) {
+            ++g_footerSuppressions;
+            if (g_footerSuppressions == 1)
+                REX::INFO("BF/VCO: exact vcoClothingButton disabled and hidden; requested footer reflow");
+        } else if ((result == Result::Unsupported || result == Result::Failed) &&
+                   !g_footerFailureLogged) {
+            g_footerFailureLogged = true;
+            REX::WARN("BF/VCO: footer suppression {} (no other buttons modified)",
+                result == Result::Unsupported ? "skipped: unrecognized layout" : "could not be verified");
+        }
     }
 
     void UpdateLabel()
@@ -611,8 +657,30 @@ namespace
         auto movie = ui->GetMenuMovie(RE::BSFixedString{ "ChargenMenu" });
         if (!movie || !movie->asMovieRoot) return;
         auto* gfx = movie->asMovieRoot.get();
-        GFxValue root, body;
-        if (!ResolveUI(root, body)) return;
+        GFxValue root, body, main;
+        if (!ResolveUI(root, body, &main)) return;
+
+        // Diagnostic2 confirmed SFEE was loaded and the preset callbacks were
+        // present when no warning appeared. Avoid inserting our row ahead
+        // of SFEE's initialization if it has not registered them yet.
+        // Never fake or replace any callback or hide a genuine warning.
+        if (g_sfeeLoaded && BF::FooterCompatibility::IsPresetUI(main)) {
+            const bool waiting = BF::FooterCompatibility::WaitForPresetCallbacks(main, true);
+            if (waiting && Clock::now() - g_chargenOpenedAt < std::chrono::seconds(2)) {
+                if (!g_presetWaitLogged) {
+                    g_presetWaitLogged = true;
+                    REX::INFO("BF/CGM: waiting briefly for SFEE preset callbacks before installing row");
+                }
+                return;
+            }
+            if (!g_presetStatusLogged) {
+                g_presetStatusLogged = true;
+                if (waiting)
+                    REX::WARN("BF/CGM: SFEE preset callbacks still unavailable; continuing without modifying them");
+                else
+                    REX::INFO("BF/CGM: SFEE preset callbacks available before row installation");
+            }
+        }
 
         // Borrow *renderable* embedded native font from BODY TYPE.
         GFxValue bodyType, labelHolder, nativeLabel;
@@ -686,6 +754,9 @@ namespace
     void OnUITick()
     {
         if (!g_chargenOpen.load()) return;
+        // Independent, bounded poll: VCO can reassert its footer state when
+        // switching tabs/input devices. No writes unless the target changed.
+        TrySuppressVcoFooter();
         static auto last = Clock::now() - std::chrono::seconds(1);
         const auto now = Clock::now();
         // Stock ActionScript sometimes reasserts an old selection during
@@ -698,7 +769,10 @@ namespace
                                      std::chrono::milliseconds(250));
         if (now - last < pollInterval) return;
         last = now;
-        if (!g_installed) TryInstallRow();
+        if (!g_installed) {
+            TryInstallRow();
+            if (g_installed) TrySuppressVcoFooter();
+        }
         // The outfit is attached to the preview MenuActor, not the BODY tab.
         // Check that actor's equipped clothing directly so configured NUDE can
         // apply on the first tab, before the user ever navigates to BODY.
@@ -799,6 +873,10 @@ namespace
             if (event.menuName == "ChargenMenu") {
                 if (event.opening) {
                     g_chargenOpen.store(true);
+                    ResetFooterCompatibility();
+                    g_vcoLoaded = ::GetModuleHandleW(L"VCOCore.dll") != nullptr;
+                    g_sfeeLoaded = ::GetModuleHandleW(L"sfee.dll") != nullptr;
+                    REX::INFO("BF/VCO: session opened; VCOCore={} SFEE={}", g_vcoLoaded, g_sfeeLoaded);
                     g_installed = false;
                     g_hover = false;
                     g_navFocus = false;
@@ -819,6 +897,8 @@ namespace
                         RestorePreviewClothing("menu-close fallback");
                     }
                     g_chargenOpen.store(false);
+                    REX::INFO("BF/VCO: session closed; verified suppressions={}", g_footerSuppressions);
+                    ResetFooterCompatibility();
                     g_removed.clear();
                     g_changedActor = nullptr;
                     g_nude = false;
@@ -858,12 +938,12 @@ namespace
 SFSE_PLUGIN_LOAD(const SFSE::LoadInterface* sfse)
 {
     SFSE::Init(sfse);
-    REX::INFO("Bare Frontier v0.1.7-rc3 loading - controller focus and reversible preview outfit");
+    REX::INFO("Bare Frontier v0.1.8 loading - VCO footer compatibility");
     const auto* messaging = SFSE::GetMessagingInterface();
     if (!messaging || !messaging->RegisterListener(OnSFSEMessage)) {
         REX::ERROR("BF/015: SFSE messaging listener registration failed");
         return false;
     }
-    REX::INFO("Bare Frontier v0.1.7-rc3 loaded");
+    REX::INFO("Bare Frontier v0.1.8 loaded");
     return true;
 }
