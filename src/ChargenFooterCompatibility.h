@@ -10,7 +10,7 @@
 
 namespace BF::FooterCompatibility
 {
-    enum class Result { NotPresent, Unsupported, AlreadyHidden, Suppressed, Failed };
+    enum class Result { DisabledByConfig, NotPresent, Unsupported, AlreadyHidden, Suppressed, Failed };
     inline constexpr unsigned kMaxManagedButtons = 32;
     inline constexpr const char* kVcoButtonName = "vcoClothingButton";
 
@@ -66,8 +66,9 @@ namespace BF::FooterCompatibility
     // Name is the exact live identity from Diagnostic2, not a translated
     // label, index, or inferred key binding. Never remove from the manager:
     // VCO can retain a reference and toggle the button on tab changes.
-    template<class V> Result Suppress(const V& main, bool vcoLoaded)
+    template<class V> Result Suppress(const V& main, bool vcoLoaded, bool hideRequested = true)
     {
+        if (!hideRequested) return Result::DisabledByConfig;
         if (!vcoLoaded) return Result::NotPresent;
         V bar, manager;
         if (!ObjectMember(main, "ButtonBar_mc", bar) || !bar.IsDisplayObject() ||

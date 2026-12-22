@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.1.9
+
+- Added `HideVcoToggleClothing` to BareFrontier.ini. The default `1` keeps VCO's Toggle Clothing button hidden. Set it to `0` to show the button.
+- Reads the new preference alongside NudeOnByDefault when Character Creator opens. Missing or invalid values preserve the default.
+- Added a versioned optional clothing classifier API for the MOS compatibility plugin, removing dependency on specific compiled code offsets or hashes.
+- Preserved the original four-piece BODY-slot policy without an extension, preview actor safety checks, manual and automatic NUDE behavior, and native Toggle Hab Suit functionality.
+
+If using MOS, update its optional compatibility plugin to v1.0.2 or a compatible newer version.
+
 ## v0.1.8
 
 - Added native compatibility with VCO's redundant Toggle Clothing footer action. Hides and disables that action when detected in the BODY tab, with automatic footer reflow.
@@ -8,7 +17,7 @@
 - Preserved existing vanilla and CharGenMenu compatibility, keyboard and controller navigation, preview-only clothing restoration, and the optional automatic NUDE setting.
 - No replacement SWF files or new dependencies are required.
 
-If using the optional MOS compatibility patch, update it to v1.0.1 alongside Bare Frontier v0.1.8.
+Bare Frontier v0.1.8 pairs with MOS Compatibility v1.0.1.
 
 ## v0.1.7
 

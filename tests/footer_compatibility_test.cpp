@@ -10,6 +10,8 @@
 #include <variant>
 #include <vector>
 #include "ChargenFooterCompatibility.h"
+#include "Preferences.h"
+#include "ClothingCompatibility.h"
 
 struct Object;
 struct Value {
@@ -85,12 +87,44 @@ Value Menu(std::vector<Value> buttons) {
 }
 bool Bool(const Value& b,const char* k) {return b.obj().members.at(k).GetBoolean();}
 using namespace BF::FooterCompatibility;
+namespace RE { class TESObjectARMO { public: bool eligible = false; }; }
+static bool MockClassifier(RE::TESObjectARMO* armor, bool) noexcept { return armor->eligible; }
+static bool OtherClassifier(RE::TESObjectARMO*, bool) noexcept { return false; }
+static void TestExtensionPolicy()
+{
+    using namespace BF::ClothingCompatibility;
+    Registry registry;
+    RE::TESObjectARMO body, modular;
+    modular.eligible = true;
+    auto stock = registry.Snapshot();
+    assert(stock.MaxPieces()==4 && stock.Eligible(&body,true,false));
+    assert(!stock.Eligible(&modular,false,false) && !stock.Eligible(nullptr,true,false));
+    assert(!registry.Register(nullptr));
+    assert(registry.Register(MockClassifier));
+    assert(registry.Register(MockClassifier));
+    assert(!registry.Register(OtherClassifier));
+    auto extension = registry.Snapshot();
+    assert(extension.MaxPieces()==16);
+    assert(extension.Eligible(&modular,false,true));
+    assert(extension.Eligible(&modular,false,false));
+    assert(!extension.Eligible(&body,true,true)); // provider can exclude MOS skin pieces
+    assert(stock.MaxPieces()==4 && stock.Eligible(&body,true,false));
+}
 int main() {
+    TestExtensionPolicy();
     auto hab=Button("instance30","TOGGLE HAB SUIT");
     auto other=Button("otherButton","TOGGLE CLOTHING");
     auto vco=Button("vcoClothingButton","translated label");
     auto menu=Menu({hab,other,vco});
     auto bar=menu.obj().members.at("ButtonBar_mc");
+    assert(BF::Preferences{}.hideVcoToggleClothing);
+    assert(!BF::Preferences{}.nudeOnByDefault);
+    assert(BF::HideVcoFromIni(L"1") && BF::HideVcoFromIni(L"") &&
+           BF::HideVcoFromIni(L"invalid") && BF::HideVcoFromIni(L"2"));
+    assert(!BF::HideVcoFromIni(L"0"));
+    assert(Suppress(menu,true,false)==Result::DisabledByConfig);
+    assert(Bool(vco,"Visible")&&Bool(vco,"Enabled")&&Bool(vco,"visible"));
+    assert(vco.obj().writes==0&&bar.obj().refreshes==0);
     assert(Suppress(menu,false)==Result::NotPresent);
     assert(vco.obj().writes==0);
     assert(Suppress(menu,true)==Result::Suppressed);
@@ -100,6 +134,8 @@ int main() {
     assert(Suppress(menu,true)==Result::AlreadyHidden&&vco.obj().writes==2&&bar.obj().refreshes==1);
     // Third-party tab re-entry re-enables the same object; reapply.
     vco.obj().members["Visible"]=true;vco.obj().members["Enabled"]=true;vco.obj().members["visible"]=true;
+    assert(Suppress(menu,true,false)==Result::DisabledByConfig);
+    assert(Bool(vco,"Visible")&&Bool(vco,"Enabled")&&bar.obj().refreshes==1);
     assert(Suppress(menu,true)==Result::Suppressed&&bar.obj().refreshes==2);
     // Fresh movie and new target object, no stored pointers.
     auto rebuilt=Button("vcoClothingButton");
@@ -128,5 +164,5 @@ int main() {
     assert(!WaitForPresetCallbacks(Menu({hab}),true));
     cgm.obj().members["GetDirectoryListing"]=Value{};
     assert(WaitForPresetCallbacks(cgm,true));
-    std::cout<<"PASS: exact VCO identity, missing/duplicate/invalid targets, native button preservation, repeated/rebuilt target, failures, SFEE readiness.\n";
+    std::cout<<"PASS: preference defaults/opt-out, stable clothing API, exact VCO identity, missing/duplicate/invalid targets, native button preservation, repeated/rebuilt target, failures, SFEE readiness.\n";
 }

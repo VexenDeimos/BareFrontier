@@ -10,12 +10,15 @@
 #include "RE/S/ScaleformGFxValue.h"
 #include "RE/T/TESObjectARMO.h"
 #include "ChargenFooterCompatibility.h"
+#include "Preferences.h"
+#include "ClothingCompatibility.h"
 
 #include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <array>
 #include <filesystem>
@@ -28,7 +31,7 @@
 
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (c) 2026 VexenDeimos
-// Bare Frontier v0.1.8.
+// Bare Frontier v0.1.9.
 // Changes are deliberately limited to the character editor's separate MenuActor.
 // Player equipment, records, and save data are not modified.
 namespace
@@ -48,6 +51,8 @@ namespace
 
     // Per-menu scalar state only; never retain GFx objects across UI ticks.
     bool g_vcoLoaded = false;
+    bool g_hideVcoToggleClothing = true;
+    BF::ClothingCompatibility::Registry g_clothingRegistry;
     bool g_sfeeLoaded = false;
     bool g_presetWaitLogged = false;
     bool g_presetStatusLogged = false;
@@ -58,6 +63,7 @@ namespace
     void ResetFooterCompatibility()
     {
         g_vcoLoaded = false;
+        g_hideVcoToggleClothing = true;
         g_sfeeLoaded = false;
         g_presetWaitLogged = false;
         g_presetStatusLogged = false;
@@ -73,21 +79,28 @@ namespace
     };
     std::vector<SavedArmor> g_removed;
 
-    // The INI is optional. Missing/invalid value means the original OFF default.
+    // Both optional settings are read once for each Character Creator session.
     // Resolve from Starfield.exe rather than relying on process working directory.
-    bool ReadAutoNudePreference()
+    BF::Preferences ReadPreferences()
     {
+        BF::Preferences prefs;
         std::array<wchar_t, 32768> executablePath{};
         const auto n = ::GetModuleFileNameW(nullptr, executablePath.data(),
             static_cast<DWORD>(executablePath.size()));
         if (n == 0 || n >= executablePath.size()) {
-            REX::WARN("BF/CONFIG: cannot resolve Starfield path; defaulting NUDE to OFF");
-            return false;
+            REX::WARN("BF/CONFIG: cannot resolve Starfield path; using default preferences");
+            return prefs;
         }
         const auto ini = std::filesystem::path(executablePath.data()).parent_path() /
             L"Data" / L"SFSE" / L"Plugins" / L"BareFrontier.ini";
-        return ::GetPrivateProfileIntW(L"General", L"NudeOnByDefault", 0,
+        prefs.nudeOnByDefault = ::GetPrivateProfileIntW(L"General", L"NudeOnByDefault", 0,
             ini.c_str()) == 1;
+        std::array<wchar_t, 16> hideValue{};
+        const auto count = ::GetPrivateProfileStringW(L"General", L"HideVcoToggleClothing", L"1",
+            hideValue.data(), static_cast<DWORD>(hideValue.size()), ini.c_str());
+        if (count < hideValue.size() - 1)
+            prefs.hideVcoToggleClothing = BF::HideVcoFromIni(std::wstring_view(hideValue.data(), count));
+        return prefs;
     }
 
     bool ReadInt(const GFxValue& obj, const char* name, std::int32_t& out)
@@ -160,7 +173,7 @@ namespace
 
     void TrySuppressVcoFooter()
     {
-        if (!g_chargenOpen.load() || !g_installed || !g_vcoLoaded) return;
+        if (!g_chargenOpen.load() || !g_installed || !g_vcoLoaded || !g_hideVcoToggleClothing) return;
         const auto now = Clock::now();
         if (now < g_footerNext) return;
         g_footerNext = now + std::chrono::milliseconds(50);
@@ -170,7 +183,7 @@ namespace
         // The live trace identifies this as VCO's injected button, independent
         // of the stock HAB SUIT action. Work with either menu implementation.
         using namespace BF::FooterCompatibility;
-        const auto result = Suppress(main, g_vcoLoaded);
+        const auto result = Suppress(main, g_vcoLoaded, g_hideVcoToggleClothing);
         if (result == Result::Suppressed) {
             ++g_footerSuppressions;
             if (g_footerSuppressions == 1)
@@ -312,6 +325,7 @@ namespace
             REX::WARN("BF/015b: ActorEquipManager unavailable; OFF unchanged");
             return false;
         }
+        const auto clothingPolicy = g_clothingRegistry.Snapshot();
         std::vector<SavedArmor> eligible;
         {
             // Snapshot before the operation; never hold the inventory lock while equipping.
@@ -328,12 +342,12 @@ namespace
                 const auto mask = armor->bipedModelData.bipedObjectSlots;
                 REX::DEBUG("BF/015b: equipped preview ARMO {:08X}, mask={:08X}",
                     armor->GetFormID(), mask);
-                if ((mask & (1u << 3)) != 0) {
+                if (clothingPolicy.Eligible(armor, (mask & (1u << 3)) != 0, true)) {
                     eligible.push_back({ armor, item.instanceData });
                 }
             }
         }
-        if (eligible.empty() || eligible.size() > 4) {
+        if (eligible.empty() || eligible.size() > clothingPolicy.MaxPieces()) {
             REX::WARN("BF/015b: eligible BODY outfit count={}, refusing change", eligible.size());
             return false;
         }
@@ -782,6 +796,7 @@ namespace
             } else {
                 auto* actor = GetPreviewActor();
                 std::uint32_t eligibleOutfits = 0;
+                const auto clothingPolicy = g_clothingRegistry.Snapshot();
                 if (IsSafePreview(actor)) {
                     {
                         const auto guard = actor->inventoryList.LockRead();
@@ -791,14 +806,14 @@ namespace
                                 if (!item.object || !item.IsEquipped()) continue;
                                 auto* armor = item.object->As<RE::TESObjectARMO>();
                                 if (!armor) continue;
-                                if ((armor->bipedModelData.bipedObjectSlots & (1u << 3)) != 0) {
+                                if (clothingPolicy.Eligible(armor, (armor->bipedModelData.bipedObjectSlots & (1u << 3)) != 0, false)) {
                                     ++eligibleOutfits;
-                                    if (eligibleOutfits > 4) break;
+                                    if (eligibleOutfits > clothingPolicy.MaxPieces()) break;
                                 }
                             }
                         }
                     } // Release inventory read lock before unequipping anything.
-                    if (eligibleOutfits >= 1 && eligibleOutfits <= 4) {
+                    if (eligibleOutfits >= 1 && eligibleOutfits <= clothingPolicy.MaxPieces()) {
                         // Only one removal attempt. Manual user actions always
                         // cancel pending startup behavior via QueueToggle().
                         g_autoNudePending = false;
@@ -885,7 +900,11 @@ namespace
                     g_removed.clear();
                     g_changedActor = nullptr;
                     g_chargenOpenedAt = Clock::now();
-                    g_autoNudePending = ReadAutoNudePreference();
+                    const auto prefs = ReadPreferences();
+                    g_autoNudePending = prefs.nudeOnByDefault;
+                    g_hideVcoToggleClothing = prefs.hideVcoToggleClothing;
+                    REX::INFO("BF/CONFIG: HideVcoToggleClothing={} for this Character Creator session",
+                        g_hideVcoToggleClothing ? 1 : 0);
                     REX::INFO("BF/CONFIG: NudeOnByDefault={} for this Character Creator session",
                         g_autoNudePending ? 1 : 0);
                     REX::INFO("BF/015: Chargen OPEN - automatic clickable row pending");
@@ -935,15 +954,24 @@ namespace
     }
 }
 
+// Stable optional-plugin registration. Do not modify equipped actors here.
+// The existing preview-only code calls this classifier during inventory scans.
+extern "C" __declspec(dllexport) bool BareFrontier_RegisterClothingClassifierV1(
+    BF::ClothingCompatibility::Classifier classifier) noexcept
+{
+    if (g_chargenOpen.load()) return false;
+    return g_clothingRegistry.Register(classifier);
+}
+
 SFSE_PLUGIN_LOAD(const SFSE::LoadInterface* sfse)
 {
     SFSE::Init(sfse);
-    REX::INFO("Bare Frontier v0.1.8 loading - VCO footer compatibility");
+    REX::INFO("Bare Frontier v0.1.9 loading - configurable VCO footer and clothing compatibility API");
     const auto* messaging = SFSE::GetMessagingInterface();
     if (!messaging || !messaging->RegisterListener(OnSFSEMessage)) {
         REX::ERROR("BF/015: SFSE messaging listener registration failed");
         return false;
     }
-    REX::INFO("Bare Frontier v0.1.8 loaded");
+    REX::INFO("Bare Frontier v0.1.9 loaded");
     return true;
 }
